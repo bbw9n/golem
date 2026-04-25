@@ -1,0 +1,40 @@
+# Go build artifacts
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Go workspace and vendoring generated outside normal module flow
+go.work
+go.work.sum
+/vendor/
+
+# Coverage, profiling, and benchmark output
+coverage.out
+coverage.html
+*.prof
+*.pprof
+*.trace
+
+# Logs and local environment
+*.log
+.env
+.env.*
+!.env.example
+
+# Editor and IDE state
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Temporary caches
+.cache/
+.tmp/
+tmp/

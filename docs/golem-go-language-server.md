@@ -211,15 +211,12 @@ MVP:
 - Document symbols.
 - Workspace symbols from declaration indexes.
 - Same-file and same-package go-to definition.
-- Syntactic completion from package declarations and imports.
+- Syntactic completion from package declarations.
 
 Next:
 
-- Package-local type checking.
-- Hover from local type information.
-- Completion with direct-import export surfaces.
-- Fast package diagnostics.
-- Import path completion from a module-cache index.
+- Module-cache import path completion beyond the standard library.
+- Disk-persisted export surfaces instead of memory-only importer summaries.
 
 Later:
 
@@ -315,3 +312,86 @@ make the project brittle.
 The first proof point should be simple and measurable: after editing inside a
 function body, document symbols and same-package completion should be served
 without rechecking or rescanning unrelated packages.
+
+## gopls Gap Tracker
+
+Use this section as a living checkpoint. After each implementation pass, update
+what Golem shares with `gopls`, where it intentionally diverges, and what is
+still missing before the divergence is meaningful in real projects.
+
+Current shared ground:
+
+- Both systems keep editor overlays as direct inputs.
+- Both systems cache parsed syntax and package-derived facts.
+- Both systems use immutable-ish request state rather than mutating feature code
+  directly from every LSP handler.
+- Both systems aim to avoid recomputing downstream work for local edits when the
+  public package shape did not change.
+
+Current Golem divergence:
+
+- The central abstraction is a generic hash-validated query graph.
+- Query results record the exact input/query hashes they used.
+- Concurrent requests for the same uncached query are coalesced through the DB's
+  inflight table, so one leader computes while waiters reuse the same result.
+- LSP features are being built as composed queries from the start.
+- The first package index is intentionally small and foreground-friendly:
+  package membership scans the current package directory on demand, without a
+  `go/packages` load or a whole-workspace metadata graph.
+- Package identity now includes module root, file directory, package name, and a
+  package variant plus a build configuration composed from `GOOS`, `GOARCH`,
+  `CGO_ENABLED`, and build tags supplied through initialization options.
+- Package file membership now filters open and closed same-directory files using
+  `//go:build` constraints and filename suffix constraints such as `_linux.go`
+  and `_linux_amd64.go` against the active build configuration.
+- Open editor buffers take precedence over disk content, while closed files are
+  refreshed from disk and removed from the in-memory file set when deleted.
+- `workspace/symbol` is implemented as an explicit on-demand query: it captures
+  LSP workspace roots from initialization, recursively scans Go files under
+  those roots, skips heavy directories such as `vendor`, `.git`, and `testdata`,
+  and returns matching declaration summaries.
+- `textDocument/completion` is implemented as a package-local syntactic query:
+  it extracts the prefix at the cursor, reads package declarations through the
+  same package index as definition, de-duplicates labels, and respects build
+  constraints, enriches local symbols with package-local `go/types` details,
+  and assigns simple kind-ranked sort keys before returning completion items.
+- Selector completion for direct imports now handles expressions like `fmt.Pr`
+  by resolving the file-local qualifier to an import path, then reusing a compact
+  `semantic.exportSurfaceForImportPath` query across files before filtering its
+  exported scope names by prefix; this is memory export-surface v1, not yet a
+  disk-persisted shallow export cache.
+- Import string completion now merges cached `semantic.standardImportPaths`
+  results from `GOROOT/src` with cached local module package paths derived from
+  `go.mod`, without invoking `go list` or scanning the module cache on the
+  foreground path.
+- `textDocument/publishDiagnostics` now reports parser syntax errors plus
+  package-local `go/types` errors after open/change/close, without running
+  analyzers or whole-workspace diagnostics.
+- `textDocument/hover` now runs a package-local `go/types` check on demand and
+  returns local object/type information without building a workspace-wide
+  semantic graph.
+- Package file membership recognizes regular packages, internal test variants,
+  and external `_test` packages.
+- Declaration summaries for functions ignore body spans, so implementation-only
+  edits do not change the declaration index hash.
+
+Current gopls advantages:
+
+- Real package identity across modules, workspaces, build tags, test variants,
+  cgo, generated files, and custom package drivers.
+- Mature type checking, diagnostics, imports, completion, references, rename,
+  analyzers, and persistent export/analysis caches.
+- Sophisticated invalidation around package handles, metadata graphs, shallow
+  export data, and type reference reachability.
+
+Next divergence checkpoints:
+
+- Workspace package discovery should account for `go.work`, vendoring,
+  generated files, deleted-file reconciliation for recursive scans, and
+  background file watching.
+- Declaration indexes should remain green when an edit only changes function
+  bodies.
+- Package export-surface hashes should become the dependency boundary for
+  downstream packages.
+- Type checking should be demand-driven and package-local before broader
+  workspace operations run.

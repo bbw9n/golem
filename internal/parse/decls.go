@@ -28,6 +28,7 @@ type Range struct {
 }
 
 type Decl struct {
+	URI            string
 	Name           string
 	Detail         string
 	Kind           DeclKind
@@ -61,10 +62,11 @@ func Declarations(ctx context.Context, filename string, content []byte) ([]Decl,
 				detail = "method"
 			}
 			decls = append(decls, Decl{
+				URI:            filename,
 				Name:           decl.Name.Name,
 				Detail:         detail,
 				Kind:           kind,
-				Range:          nodeRange(fset, decl),
+				Range:          funcSignatureRange(fset, decl),
 				SelectionRange: identRange(fset, decl.Name),
 			})
 		case *ast.GenDecl:
@@ -80,6 +82,7 @@ func specDecls(fset *token.FileSet, parent *ast.GenDecl, spec ast.Spec) []Decl {
 	switch spec := spec.(type) {
 	case *ast.TypeSpec:
 		return []Decl{{
+			URI:            fset.Position(spec.Pos()).Filename,
 			Name:           spec.Name.Name,
 			Kind:           DeclType,
 			Range:          nodeRange(fset, parent),
@@ -93,6 +96,7 @@ func specDecls(fset *token.FileSet, parent *ast.GenDecl, spec ast.Spec) []Decl {
 		decls := make([]Decl, 0, len(spec.Names))
 		for _, name := range spec.Names {
 			decls = append(decls, Decl{
+				URI:            fset.Position(name.Pos()).Filename,
 				Name:           name.Name,
 				Kind:           kind,
 				Range:          nodeRange(fset, parent),
@@ -109,6 +113,17 @@ func nodeRange(fset *token.FileSet, node ast.Node) Range {
 	return Range{
 		Start: toPosition(fset.Position(node.Pos())),
 		End:   toPosition(fset.Position(node.End())),
+	}
+}
+
+func funcSignatureRange(fset *token.FileSet, decl *ast.FuncDecl) Range {
+	end := decl.End()
+	if decl.Body != nil {
+		end = decl.Type.End()
+	}
+	return Range{
+		Start: toPosition(fset.Position(decl.Pos())),
+		End:   toPosition(fset.Position(end)),
 	}
 }
 

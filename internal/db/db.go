@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 
 	golemfile "github.com/bbw9n/golem/internal/file"
@@ -25,29 +27,39 @@ func (k QueryKey) String() string {
 
 // Dependency records that one query used another query while computing.
 type Dependency struct {
-	Key      QueryKey
-	Revision Revision
+	Key  QueryKey
+	Hash string
 }
 
 type memoEntry struct {
 	revision Revision
 	value    any
+	hash     string
 	deps     []Dependency
+}
+
+type inflightCall struct {
+	done  chan struct{}
+	value any
+	hash  string
+	err   error
 }
 
 // DB owns direct inputs and memoized query results for the current workspace.
 type DB struct {
-	mu    sync.RWMutex
-	rev   Revision
-	files map[golemfile.ID]golemfile.Snapshot
-	memo  map[QueryKey]memoEntry
+	mu       sync.RWMutex
+	rev      Revision
+	files    map[golemfile.ID]golemfile.Snapshot
+	memo     map[QueryKey]memoEntry
+	inflight map[QueryKey]*inflightCall
 }
 
 // New creates an empty query database.
 func New() *DB {
 	return &DB{
-		files: make(map[golemfile.ID]golemfile.Snapshot),
-		memo:  make(map[QueryKey]memoEntry),
+		files:    make(map[golemfile.ID]golemfile.Snapshot),
+		memo:     make(map[QueryKey]memoEntry),
+		inflight: make(map[QueryKey]*inflightCall),
 	}
 }
 
@@ -103,49 +115,208 @@ func (db *DB) File(id golemfile.ID) (golemfile.Snapshot, bool) {
 	return snapshot, true
 }
 
-// Get returns a memoized query value for the current revision, computing it on
-// demand. The dependency list is intentionally recorded now even though the
-// first invalidation strategy is revision-wide; later red/green validation can
-// reuse this shape without changing callers.
+// FileContent returns an input file's content and records it as a query
+// dependency. This makes file contents the leaves of the query graph.
+func (db *DB) FileContent(ctx context.Context, id golemfile.ID) ([]byte, bool) {
+	snapshot, ok := db.File(id)
+	key := FileContentKey(id)
+	if !ok {
+		recordDependency(ctx, key, missingHash)
+		return nil, false
+	}
+	recordDependency(ctx, key, snapshot.Hash)
+	return snapshot.Content, true
+}
+
+// FileHash returns an input file's content hash and records the same input
+// dependency as FileContent without copying the file bytes.
+func (db *DB) FileHash(ctx context.Context, id golemfile.ID) (string, bool) {
+	db.mu.RLock()
+	snapshot, ok := db.files[id]
+	db.mu.RUnlock()
+
+	key := FileContentKey(id)
+	if !ok {
+		recordDependency(ctx, key, missingHash)
+		return "", false
+	}
+	recordDependency(ctx, key, snapshot.Hash)
+	return snapshot.Hash, true
+}
+
+// FileContentKey identifies the direct file-content input for id.
+func FileContentKey(id golemfile.ID) QueryKey {
+	return QueryKey{Kind: "input.file.content", Key: string(id)}
+}
+
+// FileIDs returns the currently known input files and records the file set as a
+// direct input dependency.
+func (db *DB) FileIDs(ctx context.Context) []golemfile.ID {
+	db.mu.RLock()
+	ids := make([]golemfile.ID, 0, len(db.files))
+	for id := range db.files {
+		ids = append(ids, id)
+	}
+	db.mu.RUnlock()
+
+	slices.Sort(ids)
+	recordDependency(ctx, FileSetKey(), stableHash(ids))
+	return ids
+}
+
+// FileSetKey identifies the direct input containing the current file ID set.
+func FileSetKey() QueryKey {
+	return QueryKey{Kind: "input.file.set", Key: "open"}
+}
+
+// Get returns a memoized query value, computing it on demand. Cached values are
+// re-used across revisions when all recorded dependency hashes are still green.
 func Get[T any](ctx context.Context, database *DB, key QueryKey, compute func(context.Context) (T, error)) (T, error) {
-	rev := database.Revision()
+	if currentRecorder(ctx) == nil {
+		ctx = WithRecorder(ctx)
+	}
 
 	database.mu.RLock()
 	entry, ok := database.memo[key]
 	database.mu.RUnlock()
-	if ok && entry.revision == rev {
+	if ok && database.entryValid(key, entry, make(map[QueryKey]bool)) {
 		if value, ok := entry.value.(T); ok {
-			recordDependency(ctx, key, rev)
+			recordDependency(ctx, key, entry.hash)
 			return value, nil
 		}
 		var zero T
 		return zero, fmt.Errorf("memoized query %s has unexpected type %T", key, entry.value)
 	}
 
+	call, leader := database.joinInflight(key)
+	if !leader {
+		select {
+		case <-call.done:
+			if call.err != nil {
+				var zero T
+				return zero, call.err
+			}
+			value, ok := call.value.(T)
+			if !ok {
+				var zero T
+				return zero, fmt.Errorf("coalesced query %s has unexpected type %T", key, call.value)
+			}
+			recordDependency(ctx, key, call.hash)
+			return value, nil
+		case <-ctx.Done():
+			var zero T
+			return zero, ctx.Err()
+		}
+	}
+	defer database.finishInflight(key, call)
+
 	recorder := currentRecorder(ctx)
 	frame := &queryFrame{key: key}
-	if recorder != nil {
-		recorder.push(frame)
-		defer recorder.pop()
-	}
+	recorder.push(frame)
+	defer recorder.pop()
 
 	value, err := compute(ctx)
 	if err != nil {
+		call.err = err
 		var zero T
 		return zero, err
 	}
 
 	deps := append([]Dependency(nil), frame.deps...)
+	hash := stableHash(value)
 	database.mu.Lock()
 	database.memo[key] = memoEntry{
-		revision: rev,
+		revision: database.rev,
 		value:    value,
+		hash:     hash,
 		deps:     deps,
 	}
 	database.mu.Unlock()
 
-	recordDependency(ctx, key, rev)
+	call.value = value
+	call.hash = hash
+	recordDependency(ctx, key, hash)
 	return value, nil
+}
+
+func (db *DB) joinInflight(key QueryKey) (*inflightCall, bool) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if call, ok := db.inflight[key]; ok {
+		return call, false
+	}
+	call := &inflightCall{done: make(chan struct{})}
+	db.inflight[key] = call
+	return call, true
+}
+
+func (db *DB) finishInflight(key QueryKey, call *inflightCall) {
+	db.mu.Lock()
+	if db.inflight[key] == call {
+		delete(db.inflight, key)
+	}
+	db.mu.Unlock()
+	close(call.done)
+}
+
+func (db *DB) entryValid(key QueryKey, entry memoEntry, seen map[QueryKey]bool) bool {
+	if seen[key] {
+		return true
+	}
+	seen[key] = true
+
+	for _, dep := range entry.deps {
+		hash, ok := db.currentHash(dep.Key, seen)
+		if !ok || hash != dep.Hash {
+			return false
+		}
+	}
+	return true
+}
+
+func (db *DB) currentHash(key QueryKey, seen map[QueryKey]bool) (string, bool) {
+	if key.Kind == "input.file.set" {
+		db.mu.RLock()
+		ids := make([]golemfile.ID, 0, len(db.files))
+		for id := range db.files {
+			ids = append(ids, id)
+		}
+		db.mu.RUnlock()
+		slices.Sort(ids)
+		return stableHash(ids), true
+	}
+
+	if key.Kind == "input.file.content" {
+		db.mu.RLock()
+		snapshot, ok := db.files[golemfile.ID(key.Key)]
+		db.mu.RUnlock()
+		if !ok {
+			return missingHash, true
+		}
+		return snapshot.Hash, true
+	}
+
+	db.mu.RLock()
+	entry, ok := db.memo[key]
+	db.mu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	if !db.entryValid(key, entry, seen) {
+		return "", false
+	}
+	return entry.hash, true
+}
+
+const missingHash = "missing"
+
+func stableHash(value any) string {
+	data, err := json.Marshal(value)
+	if err != nil {
+		data = []byte(fmt.Sprintf("%#v", value))
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // WithRecorder enables query dependency recording beneath ctx.
@@ -177,7 +348,7 @@ func (r *queryRecorder) pop() {
 	r.stack = r.stack[:len(r.stack)-1]
 }
 
-func recordDependency(ctx context.Context, key QueryKey, rev Revision) {
+func recordDependency(ctx context.Context, key QueryKey, hash string) {
 	recorder := currentRecorder(ctx)
 	if recorder == nil || len(recorder.stack) == 0 {
 		return
@@ -186,5 +357,5 @@ func recordDependency(ctx context.Context, key QueryKey, rev Revision) {
 	if parent.key == key {
 		return
 	}
-	parent.deps = append(parent.deps, Dependency{Key: key, Revision: rev})
+	parent.deps = append(parent.deps, Dependency{Key: key, Hash: hash})
 }

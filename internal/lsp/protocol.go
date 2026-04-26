@@ -16,6 +16,12 @@ type responseMessage struct {
 	Error   *responseError  `json:"error,omitempty"`
 }
 
+type notificationMessage struct {
+	JSONRPC string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
 type responseError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
@@ -26,9 +32,23 @@ type initializeResult struct {
 	ServerInfo   serverInfo         `json:"serverInfo"`
 }
 
+type initializeParams struct {
+	InitializationOptions json.RawMessage   `json:"initializationOptions,omitempty"`
+	RootURI               string            `json:"rootUri,omitempty"`
+	WorkspaceFolders      []workspaceFolder `json:"workspaceFolders,omitempty"`
+}
+
 type serverCapabilities struct {
-	TextDocumentSync       int  `json:"textDocumentSync"`
-	DocumentSymbolProvider bool `json:"documentSymbolProvider"`
+	TextDocumentSync        int               `json:"textDocumentSync"`
+	DocumentSymbolProvider  bool              `json:"documentSymbolProvider"`
+	DefinitionProvider      bool              `json:"definitionProvider"`
+	HoverProvider           bool              `json:"hoverProvider"`
+	CompletionProvider      completionOptions `json:"completionProvider"`
+	WorkspaceSymbolProvider bool              `json:"workspaceSymbolProvider"`
+}
+
+type completionOptions struct {
+	TriggerCharacters []string `json:"triggerCharacters,omitempty"`
 }
 
 type serverInfo struct {
@@ -71,6 +91,105 @@ type didCloseTextDocumentParams struct {
 
 type documentSymbolParams struct {
 	TextDocument textDocumentIdentifier `json:"textDocument"`
+}
+
+type workspaceSymbolParams struct {
+	Query string `json:"query"`
+}
+
+type textDocumentPositionParams struct {
+	TextDocument textDocumentIdentifier `json:"textDocument"`
+	Position     position               `json:"position"`
+}
+
+type completionList struct {
+	IsIncomplete bool             `json:"isIncomplete"`
+	Items        []completionItem `json:"items"`
+}
+
+type completionItem struct {
+	Label    string             `json:"label"`
+	Kind     completionItemKind `json:"kind,omitempty"`
+	Detail   string             `json:"detail,omitempty"`
+	SortText string             `json:"sortText,omitempty"`
+}
+
+type completionItemKind int
+
+const (
+	completionItemKindText        completionItemKind = 1
+	completionItemKindMethod      completionItemKind = 2
+	completionItemKindFunction    completionItemKind = 3
+	completionItemKindConstructor completionItemKind = 4
+	completionItemKindField       completionItemKind = 5
+	completionItemKindVariable    completionItemKind = 6
+	completionItemKindClass       completionItemKind = 7
+	completionItemKindInterface   completionItemKind = 8
+	completionItemKindModule      completionItemKind = 9
+	completionItemKindProperty    completionItemKind = 10
+	completionItemKindUnit        completionItemKind = 11
+	completionItemKindValue       completionItemKind = 12
+	completionItemKindEnum        completionItemKind = 13
+	completionItemKindKeyword     completionItemKind = 14
+	completionItemKindSnippet     completionItemKind = 15
+	completionItemKindColor       completionItemKind = 16
+	completionItemKindFile        completionItemKind = 17
+	completionItemKindReference   completionItemKind = 18
+	completionItemKindFolder      completionItemKind = 19
+	completionItemKindEnumMember  completionItemKind = 20
+	completionItemKindConstant    completionItemKind = 21
+	completionItemKindStruct      completionItemKind = 22
+	completionItemKindEvent       completionItemKind = 23
+	completionItemKindOperator    completionItemKind = 24
+	completionItemKindTypeParam   completionItemKind = 25
+)
+
+type publishDiagnosticsParams struct {
+	URI         string       `json:"uri"`
+	Diagnostics []diagnostic `json:"diagnostics"`
+}
+
+type diagnostic struct {
+	Range    lspRange           `json:"range"`
+	Severity diagnosticSeverity `json:"severity,omitempty"`
+	Source   string             `json:"source,omitempty"`
+	Message  string             `json:"message"`
+}
+
+type diagnosticSeverity int
+
+const (
+	diagnosticSeverityError       diagnosticSeverity = 1
+	diagnosticSeverityWarning     diagnosticSeverity = 2
+	diagnosticSeverityInformation diagnosticSeverity = 3
+	diagnosticSeverityHint        diagnosticSeverity = 4
+)
+
+type hover struct {
+	Contents markupContent `json:"contents"`
+	Range    lspRange      `json:"range,omitempty"`
+}
+
+type markupContent struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+
+type workspaceFolder struct {
+	URI  string `json:"uri"`
+	Name string `json:"name,omitempty"`
+}
+
+type location struct {
+	URI   string   `json:"uri"`
+	Range lspRange `json:"range"`
+}
+
+type symbolInformation struct {
+	Name          string     `json:"name"`
+	Kind          symbolKind `json:"kind"`
+	Location      location   `json:"location"`
+	ContainerName string     `json:"containerName,omitempty"`
 }
 
 type documentSymbol struct {

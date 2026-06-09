@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	golemfile "github.com/bbw9n/golem/internal/file"
 )
@@ -45,6 +46,19 @@ type inflightCall struct {
 	err   error
 }
 
+// QueryStats records lightweight per-query counters and timings.
+type QueryStats struct {
+	Hits          int64
+	Misses        int64
+	Coalesced     int64
+	Errors        int64
+	TotalCompute  time.Duration
+	TotalWait     time.Duration
+	LastCompute   time.Duration
+	LastWait      time.Duration
+	LastErrorText string
+}
+
 // DB owns direct inputs and memoized query results for the current workspace.
 type DB struct {
 	mu       sync.RWMutex
@@ -52,6 +66,7 @@ type DB struct {
 	files    map[golemfile.ID]golemfile.Snapshot
 	memo     map[QueryKey]memoEntry
 	inflight map[QueryKey]*inflightCall
+	stats    map[QueryKey]QueryStats
 }
 
 // New creates an empty query database.
@@ -60,6 +75,7 @@ func New() *DB {
 		files:    make(map[golemfile.ID]golemfile.Snapshot),
 		memo:     make(map[QueryKey]memoEntry),
 		inflight: make(map[QueryKey]*inflightCall),
+		stats:    make(map[QueryKey]QueryStats),
 	}
 }
 
@@ -100,6 +116,33 @@ func (db *DB) DeleteFile(id golemfile.ID) {
 	}
 	db.rev++
 	delete(db.files, id)
+}
+
+func (db *DB) ClearMemo() {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.rev++
+	db.memo = make(map[QueryKey]memoEntry)
+}
+
+// QueryStats returns a point-in-time copy of per-query counters and timings.
+func (db *DB) QueryStats() map[QueryKey]QueryStats {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	stats := make(map[QueryKey]QueryStats, len(db.stats))
+	for key, value := range db.stats {
+		stats[key] = value
+	}
+	return stats
+}
+
+// ResetQueryStats clears accumulated query instrumentation without touching
+// inputs, memoized values, or the workspace revision.
+func (db *DB) ResetQueryStats() {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.stats = make(map[QueryKey]QueryStats)
 }
 
 // File returns a copy of the current file snapshot.
@@ -181,41 +224,60 @@ func Get[T any](ctx context.Context, database *DB, key QueryKey, compute func(co
 	database.mu.RUnlock()
 	if ok && database.entryValid(key, entry, make(map[QueryKey]bool)) {
 		if value, ok := entry.value.(T); ok {
+			database.recordQueryStats(key, func(stats *QueryStats) {
+				stats.Hits++
+			})
 			recordDependency(ctx, key, entry.hash)
 			return value, nil
 		}
 		var zero T
-		return zero, fmt.Errorf("memoized query %s has unexpected type %T", key, entry.value)
+		err := fmt.Errorf("memoized query %s has unexpected type %T", key, entry.value)
+		database.recordQueryError(key, err)
+		return zero, err
 	}
 
 	call, leader := database.joinInflight(key)
 	if !leader {
+		waitStart := time.Now()
 		select {
 		case <-call.done:
+			wait := time.Since(waitStart)
 			if call.err != nil {
 				var zero T
+				database.recordCoalescedQuery(key, wait, call.err)
 				return zero, call.err
 			}
 			value, ok := call.value.(T)
 			if !ok {
 				var zero T
-				return zero, fmt.Errorf("coalesced query %s has unexpected type %T", key, call.value)
+				err := fmt.Errorf("coalesced query %s has unexpected type %T", key, call.value)
+				database.recordCoalescedQuery(key, wait, err)
+				return zero, err
 			}
+			database.recordCoalescedQuery(key, wait, nil)
 			recordDependency(ctx, key, call.hash)
 			return value, nil
 		case <-ctx.Done():
 			var zero T
-			return zero, ctx.Err()
+			err := ctx.Err()
+			database.recordCoalescedQuery(key, time.Since(waitStart), err)
+			return zero, err
 		}
 	}
 	defer database.finishInflight(key, call)
+	database.recordQueryStats(key, func(stats *QueryStats) {
+		stats.Misses++
+	})
 
 	recorder := currentRecorder(ctx)
 	frame := &queryFrame{key: key}
 	recorder.push(frame)
 	defer recorder.pop()
 
+	computeStart := time.Now()
 	value, err := compute(ctx)
+	computeDuration := time.Since(computeStart)
+	database.recordComputedQuery(key, computeDuration, err)
 	if err != nil {
 		call.err = err
 		var zero T
@@ -248,6 +310,45 @@ func (db *DB) joinInflight(key QueryKey) (*inflightCall, bool) {
 	call := &inflightCall{done: make(chan struct{})}
 	db.inflight[key] = call
 	return call, true
+}
+
+func (db *DB) recordComputedQuery(key QueryKey, duration time.Duration, err error) {
+	db.recordQueryStats(key, func(stats *QueryStats) {
+		stats.TotalCompute += duration
+		stats.LastCompute = duration
+		if err != nil {
+			stats.Errors++
+			stats.LastErrorText = err.Error()
+		}
+	})
+}
+
+func (db *DB) recordCoalescedQuery(key QueryKey, wait time.Duration, err error) {
+	db.recordQueryStats(key, func(stats *QueryStats) {
+		stats.Coalesced++
+		stats.TotalWait += wait
+		stats.LastWait = wait
+		if err != nil {
+			stats.Errors++
+			stats.LastErrorText = err.Error()
+		}
+	})
+}
+
+func (db *DB) recordQueryError(key QueryKey, err error) {
+	db.recordQueryStats(key, func(stats *QueryStats) {
+		stats.Errors++
+		stats.LastErrorText = err.Error()
+	})
+}
+
+func (db *DB) recordQueryStats(key QueryKey, update func(*QueryStats)) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	stats := db.stats[key]
+	update(&stats)
+	db.stats[key] = stats
 }
 
 func (db *DB) finishInflight(key QueryKey, call *inflightCall) {

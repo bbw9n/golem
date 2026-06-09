@@ -31,6 +31,7 @@ type Decl struct {
 	URI            string
 	Name           string
 	Detail         string
+	Receiver       string
 	Kind           DeclKind
 	Range          Range
 	SelectionRange Range
@@ -57,14 +58,17 @@ func Declarations(ctx context.Context, filename string, content []byte) ([]Decl,
 		case *ast.FuncDecl:
 			kind := DeclFunc
 			detail := ""
+			receiver := ""
 			if decl.Recv != nil {
 				kind = DeclMethod
 				detail = "method"
+				receiver = receiverTypeName(decl.Recv)
 			}
 			decls = append(decls, Decl{
 				URI:            filename,
 				Name:           decl.Name.Name,
 				Detail:         detail,
+				Receiver:       receiver,
 				Kind:           kind,
 				Range:          funcSignatureRange(fset, decl),
 				SelectionRange: identRange(fset, decl.Name),
@@ -76,6 +80,30 @@ func Declarations(ctx context.Context, filename string, content []byte) ([]Decl,
 		}
 	}
 	return decls, nil
+}
+
+func receiverTypeName(recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 {
+		return ""
+	}
+	return baseTypeName(recv.List[0].Type)
+}
+
+func baseTypeName(expr ast.Expr) string {
+	switch expr := expr.(type) {
+	case *ast.Ident:
+		return expr.Name
+	case *ast.StarExpr:
+		return baseTypeName(expr.X)
+	case *ast.IndexExpr:
+		return baseTypeName(expr.X)
+	case *ast.IndexListExpr:
+		return baseTypeName(expr.X)
+	case *ast.SelectorExpr:
+		return expr.Sel.Name
+	default:
+		return ""
+	}
 }
 
 func specDecls(fset *token.FileSet, parent *ast.GenDecl, spec ast.Spec) []Decl {

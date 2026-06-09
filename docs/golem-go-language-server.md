@@ -136,7 +136,7 @@ The MVP semantic layer should be package-local:
 
 - Type check the current package on demand.
 - Load direct imports through `ExportSurface` or shallow export data.
-- Prefer package-local answers for definition, hover, and completion.
+- Prefer package-local answers for definition, references, hover, and completion.
 - Defer whole-workspace references and rename.
 
 For dependencies, store a compact export surface:
@@ -211,24 +211,35 @@ MVP:
 - Document symbols.
 - Workspace symbols from declaration indexes.
 - Same-file and same-package go-to definition.
+- Current-module cross-package definition for imported exported declarations.
+- Standard-library definition locations from `GOROOT/src`.
+- Dependency-module definition locations from version-aware local/module
+  `replace` targets and the module cache.
+- `go.work` sibling-module definition and import-path completion.
+- Vendor directory definition and import-path completion.
+- Generated-file filtering and deleted-file reconciliation for recursive
+  workspace scans.
+- LSP `workspace/didChangeWatchedFiles` handling for client-reported file
+  create/change/delete events.
+- Package-local references through `go/types` object identity.
+- Package-local rename as a workspace edit over object-identity references.
 - Syntactic completion from package declarations.
+- CLI query mode for the same core use cases: definition, references, rename,
+  hover, completion, diagnostics, document symbols, workspace symbols, and
+  optional query stats.
 
 Next:
 
-- Module-cache import path completion beyond the standard library.
-- Disk-persisted export surfaces instead of memory-only importer summaries.
+- Selected analyzers behind an opt-in setting.
 
 Later:
 
-- References within package.
-- Rename within package.
-- Cross-package definition for exported symbols.
-- Selected analyzers behind an opt-in setting.
 - Whole-workspace references and rename.
 
 ## Proposed Package Layout
 
 ```text
+cmd/golem/             CLI query tool and stdio LSP launcher
 cmd/golem-ls/          LSP server entrypoint
 internal/lsp/          JSON-RPC protocol glue and request routing
 internal/db/           Revisioned query database
@@ -244,6 +255,16 @@ internal/trace/        Timings, counters, and debug endpoints
 
 Keep `internal/lsp` thin. Most request handlers should translate protocol
 objects into query keys and call `db.Get`.
+
+CLI examples:
+
+```sh
+go run ./cmd/golem definition --file ./main.go --line 12 --column 8 --stats
+go run ./cmd/golem completion --file ./main.go --line 12 --column 8
+go run ./cmd/golem diagnostics --file ./main.go
+go run ./cmd/golem workspace-symbols --root . --query Handler
+go run ./cmd/golem serve
+```
 
 ## Performance Contract
 
@@ -334,6 +355,8 @@ Current Golem divergence:
 - Query results record the exact input/query hashes they used.
 - Concurrent requests for the same uncached query are coalesced through the DB's
   inflight table, so one leader computes while waiters reuse the same result.
+- The DB records per-query hit, miss, coalesced-wait, error, compute-time, and
+  wait-time counters, exposed as a snapshot API for tracing and gap checks.
 - LSP features are being built as composed queries from the start.
 - The first package index is intentionally small and foreground-friendly:
   package membership scans the current package directory on demand, without a
@@ -349,7 +372,12 @@ Current Golem divergence:
 - `workspace/symbol` is implemented as an explicit on-demand query: it captures
   LSP workspace roots from initialization, recursively scans Go files under
   those roots, skips heavy directories such as `vendor`, `.git`, and `testdata`,
-  and returns matching declaration summaries.
+  filters standard `Code generated ... DO NOT EDIT.` files from recursive
+  indexes, reconciles deleted disk files, and returns matching declaration
+  summaries.
+- Client-reported `workspace/didChangeWatchedFiles` events refresh disk-backed
+  files, preserve open overlays, remove deleted files, and clear memoized query
+  results so disk-only metadata such as `go.mod` and `go.work` is re-read.
 - `textDocument/completion` is implemented as a package-local syntactic query:
   it extracts the prefix at the cursor, reads package declarations through the
   same package index as definition, de-duplicates labels, and respects build
@@ -358,11 +386,17 @@ Current Golem divergence:
 - Selector completion for direct imports now handles expressions like `fmt.Pr`
   by resolving the file-local qualifier to an import path, then reusing a compact
   `semantic.exportSurfaceForImportPath` query across files before filtering its
-  exported scope names by prefix; this is memory export-surface v1, not yet a
-  disk-persisted shallow export cache.
+  exported scope names by prefix.
+- Import-path export surfaces are now persisted as schema-versioned JSON under
+  Golem's export-surface cache, with best-effort writes so cache permissions do
+  not break foreground completion. Cache records include schema version, Go
+  runtime version, and import-path metadata before a disk hit is accepted.
 - Import string completion now merges cached `semantic.standardImportPaths`
   results from `GOROOT/src` with cached local module package paths derived from
-  `go.mod`, without invoking `go list` or scanning the module cache on the
+  `go.mod` and `go.work`, vendored package paths under the current module's
+  `vendor` directory, plus dependency package paths from version-aware local or
+  module `replace` targets and required modules already present in the module
+  cache. It does not invoke `go list` or scan unrelated module-cache roots on the
   foreground path.
 - `textDocument/publishDiagnostics` now reports parser syntax errors plus
   package-local `go/types` errors after open/change/close, without running
@@ -386,9 +420,6 @@ Current gopls advantages:
 
 Next divergence checkpoints:
 
-- Workspace package discovery should account for `go.work`, vendoring,
-  generated files, deleted-file reconciliation for recursive scans, and
-  background file watching.
 - Declaration indexes should remain green when an edit only changes function
   bodies.
 - Package export-surface hashes should become the dependency boundary for

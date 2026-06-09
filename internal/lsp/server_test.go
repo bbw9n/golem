@@ -9,13 +9,55 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/bbw9n/golem/internal/cache"
+	"github.com/bbw9n/golem/internal/db"
 	golemfile "github.com/bbw9n/golem/internal/file"
 	"github.com/bbw9n/golem/internal/semantic"
 	"github.com/bbw9n/golem/internal/workspace"
 )
+
+func TestDebugLoggingEnabledFromEnv(t *testing.T) {
+	t.Setenv("GOLEM_LSP_DEBUG", "1")
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	if !server.debug {
+		t.Fatal("debug logging disabled, want enabled")
+	}
+}
+
+func TestLogDebugTraceIncludesQueryDeltas(t *testing.T) {
+	var logs bytes.Buffer
+	server := NewServer(nil, io.Discard, log.New(&logs, "", 0))
+	server.debug = true
+	ctx := db.WithRecorder(context.Background())
+
+	trace := server.beginDebugTrace()
+	_, err := db.Get(ctx, server.db, db.QueryKey{Kind: "test.query", Key: "debug"}, func(context.Context) (int, error) {
+		return 1, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.logDebugTrace("request", "textDocument/completion", json.RawMessage(`1`), trace, err)
+
+	got := logs.String()
+	for _, want := range []string{
+		"debug lsp.request",
+		"method=textDocument/completion",
+		`id="1"`,
+		"status=ok",
+		"test.query:debug{hit=0 miss=1",
+		"compute=",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("debug log = %q, want substring %q", got, want)
+		}
+	}
+}
 
 func TestDefinitionFindsSameFileTopLevelDeclaration(t *testing.T) {
 	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
@@ -72,6 +114,461 @@ func Use() {
 	}
 	if got.Range.Start.Line != 2 {
 		t.Fatalf("definition line = %d, want 2", got.Range.Start.Line)
+	}
+}
+
+func TestDefinitionFindsCurrentModuleImportedDeclaration(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/project\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	libDir := filepath.Join(root, "lib")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defFile := filepath.Join(libDir, "lib.go")
+	if err := os.WriteFile(defFile, []byte(`package lib
+
+type Widget struct{}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	useID := golemfile.ID(workspace.FileURI(filepath.Join(root, "main.go")))
+	server.db.SetFile(useID, 1, []byte(`package main
+
+import "example.com/project/lib"
+
+func Use() {
+	_ = lib.Widget{}
+}
+`))
+
+	got, err := server.definition(context.Background(), useID, position{Line: 5, Character: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("definition returned nil")
+	}
+	if got.URI != workspace.FileURI(defFile) {
+		t.Fatalf("definition URI = %q, want %q", got.URI, workspace.FileURI(defFile))
+	}
+	if got.Range.Start.Line != 2 {
+		t.Fatalf("definition line = %d, want 2", got.Range.Start.Line)
+	}
+}
+
+func TestDefinitionFindsAliasedCurrentModuleImport(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/project\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	widgetsDir := filepath.Join(root, "pkg", "widgets")
+	if err := os.MkdirAll(widgetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defFile := filepath.Join(widgetsDir, "widgets.go")
+	if err := os.WriteFile(defFile, []byte(`package widgets
+
+const Answer = 42
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	useID := golemfile.ID(workspace.FileURI(filepath.Join(root, "main.go")))
+	server.db.SetFile(useID, 1, []byte(`package main
+
+import w "example.com/project/pkg/widgets"
+
+func Use() {
+	_ = w.Answer
+}
+`))
+
+	got, err := server.definition(context.Background(), useID, position{Line: 5, Character: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("definition returned nil")
+	}
+	if got.URI != workspace.FileURI(defFile) {
+		t.Fatalf("definition URI = %q, want %q", got.URI, workspace.FileURI(defFile))
+	}
+}
+
+func TestDefinitionFindsImportedMethodExpression(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/project\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	libDir := filepath.Join(root, "lib")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defFile := filepath.Join(libDir, "lib.go")
+	if err := os.WriteFile(defFile, []byte(`package lib
+
+type Widget struct{}
+
+func (Widget) Build() {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	useID := golemfile.ID(workspace.FileURI(filepath.Join(root, "main.go")))
+	server.db.SetFile(useID, 1, []byte(`package main
+
+import "example.com/project/lib"
+
+func Use() {
+	_ = lib.Widget.Build
+}
+`))
+
+	got, err := server.definition(context.Background(), useID, position{Line: 5, Character: 18})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("definition returned nil")
+	}
+	if got.URI != workspace.FileURI(defFile) {
+		t.Fatalf("definition URI = %q, want %q", got.URI, workspace.FileURI(defFile))
+	}
+	if got.Range.Start.Line != 4 {
+		t.Fatalf("definition line = %d, want 4", got.Range.Start.Line)
+	}
+}
+
+func TestDefinitionFindsImportedReceiverMethodCall(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/project\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	libDir := filepath.Join(root, "lib")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defFile := filepath.Join(libDir, "lib.go")
+	if err := os.WriteFile(defFile, []byte(`package lib
+
+type Widget struct{}
+
+func (Widget) Build() {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	useID := golemfile.ID(workspace.FileURI(filepath.Join(root, "main.go")))
+	server.db.SetFile(useID, 1, []byte(`package main
+
+import "example.com/project/lib"
+
+func Use() {
+    var w lib.Widget
+    w.Build()
+}
+`))
+
+	got, err := server.definition(context.Background(), useID, position{Line: 6, Character: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("definition returned nil")
+	}
+	if got.URI != workspace.FileURI(defFile) {
+		t.Fatalf("definition URI = %q, want %q", got.URI, workspace.FileURI(defFile))
+	}
+	if got.Range.Start.Line != 4 {
+		t.Fatalf("definition line = %d, want 4", got.Range.Start.Line)
+	}
+}
+
+func TestDefinitionFindsStandardLibraryDeclaration(t *testing.T) {
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	id := golemfile.ID("file:///main.go")
+	server.db.SetFile(id, 1, []byte(`package main
+
+import "fmt"
+
+func Use() {
+	_ = fmt.Println
+}
+`))
+
+	got, err := server.definition(context.Background(), id, position{Line: 5, Character: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("definition returned nil")
+	}
+	wantPrefix := workspace.FileURI(filepath.Join(runtime.GOROOT(), "src", "fmt"))
+	if !strings.HasPrefix(got.URI, wantPrefix) {
+		t.Fatalf("definition URI = %q, want prefix %q", got.URI, wantPrefix)
+	}
+	if got.Range.Start.Line <= 0 {
+		t.Fatalf("definition line = %d, want positive line", got.Range.Start.Line)
+	}
+}
+
+func TestDefinitionFindsDependencyModuleDeclaration(t *testing.T) {
+	root := t.TempDir()
+	modCache := t.TempDir()
+	t.Setenv("GOMODCACHE", modCache)
+
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(`module example.com/project
+
+require github.com/acme/dep v1.2.3
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	depDir := filepath.Join(modCache, "github.com", "acme", "dep@v1.2.3", "pkg")
+	if err := os.MkdirAll(depDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defFile := filepath.Join(depDir, "dep.go")
+	if err := os.WriteFile(defFile, []byte(`package pkg
+
+func Build() {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	useID := golemfile.ID(workspace.FileURI(filepath.Join(root, "main.go")))
+	server.db.SetFile(useID, 1, []byte(`package main
+
+import "github.com/acme/dep/pkg"
+
+func Use() {
+	pkg.Build()
+}
+`))
+
+	got, err := server.definition(context.Background(), useID, position{Line: 5, Character: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("definition returned nil")
+	}
+	if got.URI != workspace.FileURI(defFile) {
+		t.Fatalf("definition URI = %q, want %q", got.URI, workspace.FileURI(defFile))
+	}
+	if got.Range.Start.Line != 2 {
+		t.Fatalf("definition line = %d, want 2", got.Range.Start.Line)
+	}
+}
+
+func TestDefinitionFindsVendorDeclaration(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/project\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vendorPkg := filepath.Join(root, "vendor", "github.com", "acme", "dep", "pkg")
+	if err := os.MkdirAll(vendorPkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defFile := filepath.Join(vendorPkg, "pkg.go")
+	if err := os.WriteFile(defFile, []byte(`package pkg
+
+func Build() {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	useID := golemfile.ID(workspace.FileURI(filepath.Join(root, "main.go")))
+	server.db.SetFile(useID, 1, []byte(`package main
+
+import "github.com/acme/dep/pkg"
+
+func Use() {
+	pkg.Build()
+}
+`))
+
+	got, err := server.definition(context.Background(), useID, position{Line: 5, Character: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("definition returned nil")
+	}
+	if got.URI != workspace.FileURI(defFile) {
+		t.Fatalf("definition URI = %q, want %q", got.URI, workspace.FileURI(defFile))
+	}
+}
+
+func TestDefinitionFindsGoWorkSiblingModuleDeclaration(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	sharedPkg := filepath.Join(root, "shared", "pkg")
+	if err := os.MkdirAll(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sharedPkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "go.work"), []byte(`go 1.22
+
+use (
+	./app
+	./shared
+)
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "go.mod"), []byte("module example.com/app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "shared", "go.mod"), []byte("module example.com/shared\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defFile := filepath.Join(sharedPkg, "pkg.go")
+	if err := os.WriteFile(defFile, []byte(`package pkg
+
+type Shared struct{}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	useID := golemfile.ID(workspace.FileURI(filepath.Join(app, "main.go")))
+	server.db.SetFile(useID, 1, []byte(`package main
+
+import "example.com/shared/pkg"
+
+func Use() {
+	_ = pkg.Shared{}
+}
+`))
+
+	got, err := server.definition(context.Background(), useID, position{Line: 5, Character: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("definition returned nil")
+	}
+	if got.URI != workspace.FileURI(defFile) {
+		t.Fatalf("definition URI = %q, want %q", got.URI, workspace.FileURI(defFile))
+	}
+}
+
+func TestReferencesFindsPackageLocalUses(t *testing.T) {
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	defID := golemfile.ID("file:///def.go")
+	useID := golemfile.ID("file:///use.go")
+
+	server.db.SetFile(defID, 1, []byte(`package sample
+
+type Thing struct{}
+`))
+	server.db.SetFile(useID, 1, []byte(`package sample
+
+func Build() Thing {
+	return Thing{}
+}
+`))
+
+	got, err := server.references(context.Background(), useID, position{Line: 2, Character: 13}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("references returned %d locations, want 3: %+v", len(got), got)
+	}
+	if got[0].URI != string(defID) || got[0].Range.Start.Line != 2 {
+		t.Fatalf("first reference = %+v, want declaration in def.go:2", got[0])
+	}
+}
+
+func TestReferencesCanExcludeDeclaration(t *testing.T) {
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	id := golemfile.ID("file:///sample.go")
+	server.db.SetFile(id, 1, []byte(`package sample
+
+func Use() {
+	count := 1
+	_ = count
+}
+`))
+
+	got, err := server.references(context.Background(), id, position{Line: 4, Character: 6}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("references returned %d locations, want one use: %+v", len(got), got)
+	}
+	if got[0].Range.Start.Line != 4 {
+		t.Fatalf("reference line = %d, want 4", got[0].Range.Start.Line)
+	}
+}
+
+func TestRenameBuildsPackageLocalWorkspaceEdit(t *testing.T) {
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	defID := golemfile.ID("file:///def.go")
+	useID := golemfile.ID("file:///use.go")
+
+	server.db.SetFile(defID, 1, []byte(`package sample
+
+type Thing struct{}
+`))
+	server.db.SetFile(useID, 1, []byte(`package sample
+
+func Build() Thing {
+	return Thing{}
+}
+`))
+
+	got, err := server.rename(context.Background(), useID, position{Line: 2, Character: 13}, "Widget")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Changes) != 2 {
+		t.Fatalf("rename touched %d files, want 2: %+v", len(got.Changes), got.Changes)
+	}
+	if len(got.Changes[string(defID)]) != 1 {
+		t.Fatalf("definition file edits = %+v, want one edit", got.Changes[string(defID)])
+	}
+	if len(got.Changes[string(useID)]) != 2 {
+		t.Fatalf("use file edits = %+v, want two edits", got.Changes[string(useID)])
+	}
+	for uri, edits := range got.Changes {
+		for _, edit := range edits {
+			if edit.NewText != "Widget" {
+				t.Fatalf("edit for %s has newText %q, want Widget", uri, edit.NewText)
+			}
+		}
+	}
+}
+
+func TestRenameRejectsInvalidIdentifier(t *testing.T) {
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	id := golemfile.ID("file:///sample.go")
+	server.db.SetFile(id, 1, []byte(`package sample
+
+func Use() {
+	count := 1
+	_ = count
+}
+`))
+
+	if _, err := server.rename(context.Background(), id, position{Line: 4, Character: 6}, "not valid"); err == nil {
+		t.Fatal("rename accepted invalid identifier")
+	}
+	if _, err := server.rename(context.Background(), id, position{Line: 4, Character: 6}, "_"); err == nil {
+		t.Fatal("rename accepted blank identifier")
 	}
 }
 
@@ -223,6 +720,153 @@ type OpenThing struct{}
 	}
 }
 
+func TestWorkspaceSymbolsReconcilesDeletedDiskFiles(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/sample\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "thing.go")
+	if err := os.WriteFile(file, []byte(`package sample
+
+type DeletedThing struct{}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	server.setWorkspaceRoots([]string{workspace.FileURI(root)})
+	got, err := server.workspaceSymbols(context.Background(), "DeletedThing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("workspaceSymbols returned %d symbols before delete, want 1", len(got))
+	}
+
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	got, err = server.workspaceSymbols(context.Background(), "DeletedThing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("workspaceSymbols returned stale deleted symbol: %+v", got)
+	}
+}
+
+func TestWatchedFileChangesUpdateDiskBackedFiles(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "thing.go")
+	id := golemfile.ID(workspace.FileURI(file))
+	if err := os.WriteFile(file, []byte(`package sample
+
+type WatchedThing struct{}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	if err := server.applyWatchedFileChanges(context.Background(), []fileEvent{{
+		URI:  string(id),
+		Type: fileChangeTypeCreated,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := server.db.File(id); !ok {
+		t.Fatal("watched create did not load file into DB")
+	}
+
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.applyWatchedFileChanges(context.Background(), []fileEvent{{
+		URI:  string(id),
+		Type: fileChangeTypeDeleted,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := server.db.File(id); ok {
+		t.Fatal("watched delete left stale file in DB")
+	}
+}
+
+func TestWatchedFileChangesPreserveOpenOverlay(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "thing.go")
+	id := golemfile.ID(workspace.FileURI(file))
+	if err := os.WriteFile(file, []byte("package disk\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	server.setOpen(id, true)
+	server.db.SetFile(id, 7, []byte("package overlay\n"))
+	if err := server.applyWatchedFileChanges(context.Background(), []fileEvent{{
+		URI:  string(id),
+		Type: fileChangeTypeChanged,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, ok := server.db.File(id)
+	if !ok {
+		t.Fatal("open overlay missing after watched change")
+	}
+	if snapshot.Version != 7 || string(snapshot.Content) != "package overlay\n" {
+		t.Fatalf("watched change replaced open overlay: version=%d content=%q", snapshot.Version, snapshot.Content)
+	}
+}
+
+func TestWatchedGoModChangeInvalidatesImportPathCompletion(t *testing.T) {
+	root := t.TempDir()
+	goMod := filepath.Join(root, "go.mod")
+	if err := os.WriteFile(goMod, []byte("module example.com/old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkgDir := filepath.Join(root, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "pkg.go"), []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	id := golemfile.ID(workspace.FileURI(filepath.Join(root, "main.go")))
+	server.db.SetFile(id, 1, []byte(`package main
+
+import "example.com/old/p"
+`))
+	got, err := server.completion(context.Background(), id, position{Line: 2, Character: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCompletionItem(got.Items, "example.com/old/pkg") {
+		t.Fatalf("completion items = %+v, want old module import", got.Items)
+	}
+
+	if err := os.WriteFile(goMod, []byte("module example.com/new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.applyWatchedFileChanges(context.Background(), []fileEvent{{
+		URI:  workspace.FileURI(goMod),
+		Type: fileChangeTypeChanged,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	server.db.SetFile(id, 2, []byte(`package main
+
+import "example.com/new/p"
+`))
+	got, err = server.completion(context.Background(), id, position{Line: 2, Character: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCompletionItem(got.Items, "example.com/new/pkg") {
+		t.Fatalf("completion items = %+v, want new module import after go.mod change", got.Items)
+	}
+}
+
 func TestInitializeStoresWorkspaceRootsAndAdvertisesWorkspaceSymbols(t *testing.T) {
 	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
 	root := workspace.FileURI(t.TempDir())
@@ -247,6 +891,12 @@ func TestInitializeStoresWorkspaceRootsAndAdvertisesWorkspaceSymbols(t *testing.
 	}
 	if !initResult.Capabilities.WorkspaceSymbolProvider {
 		t.Fatal("WorkspaceSymbolProvider = false, want true")
+	}
+	if !initResult.Capabilities.ReferencesProvider {
+		t.Fatal("ReferencesProvider = false, want true")
+	}
+	if !initResult.Capabilities.RenameProvider {
+		t.Fatal("RenameProvider = false, want true")
 	}
 	if len(initResult.Capabilities.CompletionProvider.TriggerCharacters) != 0 {
 		t.Fatalf("CompletionProvider = %+v, want empty options", initResult.Capabilities.CompletionProvider)
@@ -633,6 +1283,114 @@ import "example.com/project/internal/to"
 	}
 }
 
+func TestCompletionReturnsDependencyImportPaths(t *testing.T) {
+	root := t.TempDir()
+	modCache := t.TempDir()
+	t.Setenv("GOMODCACHE", modCache)
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(`module example.com/project
+
+require github.com/acme/dep v1.2.3
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	depPkg := filepath.Join(modCache, "github.com", "acme", "dep@v1.2.3", "pkg")
+	if err := os.MkdirAll(depPkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depPkg, "pkg.go"), []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	id := golemfile.ID(workspace.FileURI(filepath.Join(root, "main.go")))
+	server.db.SetFile(id, 1, []byte(`package main
+
+import "github.com/acme/dep/p"
+`))
+
+	got, err := server.completion(context.Background(), id, position{Line: 2, Character: 26})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCompletionItem(got.Items, "github.com/acme/dep/pkg") {
+		t.Fatalf("completion items = %+v, want dependency module package", got.Items)
+	}
+}
+
+func TestCompletionReturnsVendorImportPaths(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/project\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vendorPkg := filepath.Join(root, "vendor", "github.com", "acme", "dep", "pkg")
+	if err := os.MkdirAll(vendorPkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vendorPkg, "pkg.go"), []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	id := golemfile.ID(workspace.FileURI(filepath.Join(root, "main.go")))
+	server.db.SetFile(id, 1, []byte(`package main
+
+import "github.com/acme/dep/p"
+`))
+
+	got, err := server.completion(context.Background(), id, position{Line: 2, Character: 26})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCompletionItem(got.Items, "github.com/acme/dep/pkg") {
+		t.Fatalf("completion items = %+v, want vendor package", got.Items)
+	}
+}
+
+func TestCompletionReturnsGoWorkSiblingImportPaths(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	sharedPkg := filepath.Join(root, "shared", "pkg")
+	if err := os.MkdirAll(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sharedPkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "go.work"), []byte(`go 1.22
+
+use (
+	./app
+	./shared
+)
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "go.mod"), []byte("module example.com/app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "shared", "go.mod"), []byte("module example.com/shared\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedPkg, "pkg.go"), []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	id := golemfile.ID(workspace.FileURI(filepath.Join(app, "main.go")))
+	server.db.SetFile(id, 1, []byte(`package main
+
+import "example.com/shared/p"
+`))
+
+	got, err := server.completion(context.Background(), id, position{Line: 2, Character: 28})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCompletionItem(got.Items, "example.com/shared/pkg") {
+		t.Fatalf("completion items = %+v, want go.work sibling package", got.Items)
+	}
+}
+
 func TestDirectImportExportSurfaceIsPrefixIndependent(t *testing.T) {
 	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
 	id := golemfile.ID("file:///sample.go")
@@ -688,6 +1446,32 @@ import f "fmt"
 	}
 	if firstSurface.ImportPath != secondSurface.ImportPath || len(firstSurface.Symbols) != len(secondSurface.Symbols) {
 		t.Fatalf("surfaces differ: first=%+v second=%+v", firstSurface, secondSurface)
+	}
+}
+
+func TestExportSurfaceForImportPathUsesDiskCache(t *testing.T) {
+	server := NewServer(nil, io.Discard, log.New(io.Discard, "", 0))
+	surfaceCache := cache.NewExportSurfaceCache(t.TempDir())
+	server.setExportSurfaceCache(surfaceCache)
+	want := semantic.ExportSurface{
+		ImportPath: "fmt",
+		Package:    "fmt",
+		Symbols: []semantic.ImportedSymbol{{
+			Name:   "CachedOnly",
+			Kind:   "func",
+			Detail: "func CachedOnly()",
+		}},
+	}
+	if err := surfaceCache.Store(context.Background(), want); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := server.exportSurfaceForImportPath(context.Background(), "fmt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Symbols) != 1 || got.Symbols[0].Name != "CachedOnly" {
+		t.Fatalf("exportSurfaceForImportPath = %+v, want cached surface", got)
 	}
 }
 

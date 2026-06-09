@@ -6,13 +6,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/bbw9n/golem/internal/cache"
 	"github.com/bbw9n/golem/internal/db"
 	golemfile "github.com/bbw9n/golem/internal/file"
 	"github.com/bbw9n/golem/internal/parse"
@@ -33,22 +41,110 @@ type Server struct {
 	configMu sync.RWMutex
 	build    workspace.BuildConfig
 	roots    []string
+	debug    bool
 
 	openMu sync.RWMutex
 	open   map[golemfile.ID]bool
 
-	db *db.DB
+	db                 *db.DB
+	exportSurfaceCache cache.ExportSurfaceCache
 }
 
 func NewServer(in io.Reader, out io.Writer, logger *log.Logger) *Server {
 	return &Server{
-		in:     bufio.NewReader(in),
-		out:    out,
-		logger: logger,
-		build:  workspace.DefaultBuildConfig(),
-		open:   make(map[golemfile.ID]bool),
-		db:     db.New(),
+		in:                 bufio.NewReader(in),
+		out:                out,
+		logger:             logger,
+		build:              workspace.DefaultBuildConfig(),
+		debug:              debugLoggingEnabled(os.Getenv("GOLEM_LSP_DEBUG")),
+		open:               make(map[golemfile.ID]bool),
+		db:                 db.New(),
+		exportSurfaceCache: cache.DefaultExportSurfaceCache(),
 	}
+}
+
+type debugTrace struct {
+	enabled bool
+	start   time.Time
+	stats   map[db.QueryKey]db.QueryStats
+}
+
+func debugLoggingEnabled(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes", "on", "debug":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) beginDebugTrace() debugTrace {
+	if s == nil || !s.debug || s.logger == nil {
+		return debugTrace{}
+	}
+	return debugTrace{
+		enabled: true,
+		start:   time.Now(),
+		stats:   s.db.QueryStats(),
+	}
+}
+
+func (s *Server) logDebugTrace(kind, method string, id json.RawMessage, trace debugTrace, err any) {
+	if !trace.enabled {
+		return
+	}
+
+	status := "ok"
+	if err != nil {
+		status = "error"
+	}
+	s.logger.Printf(
+		"debug lsp.%s method=%s id=%s status=%s duration=%s queries=%s",
+		kind,
+		method,
+		debugRequestID(id),
+		status,
+		time.Since(trace.start),
+		queryStatsDelta(trace.stats, s.db.QueryStats()),
+	)
+}
+
+func debugRequestID(id json.RawMessage) string {
+	if len(id) == 0 {
+		return "-"
+	}
+	return strconv.Quote(string(id))
+}
+
+func queryStatsDelta(before, after map[db.QueryKey]db.QueryStats) string {
+	var parts []string
+	for key, next := range after {
+		prev := before[key]
+		hits := next.Hits - prev.Hits
+		misses := next.Misses - prev.Misses
+		coalesced := next.Coalesced - prev.Coalesced
+		errors := next.Errors - prev.Errors
+		compute := next.TotalCompute - prev.TotalCompute
+		wait := next.TotalWait - prev.TotalWait
+		if hits == 0 && misses == 0 && coalesced == 0 && errors == 0 && compute == 0 && wait == 0 {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf(
+			"%s{hit=%d miss=%d coal=%d err=%d compute=%s wait=%s}",
+			key,
+			hits,
+			misses,
+			coalesced,
+			errors,
+			compute,
+			wait,
+		))
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, ",")
 }
 
 func (s *Server) Run() error {
@@ -69,13 +165,18 @@ func (s *Server) Run() error {
 		}
 
 		if len(req.ID) == 0 {
-			if err := s.handleNotification(ctx, req); err != nil {
+			trace := s.beginDebugTrace()
+			err := s.handleNotification(ctx, req)
+			s.logDebugTrace("notification", req.Method, nil, trace, err)
+			if err != nil {
 				s.logger.Printf("notification %s failed: %v", req.Method, err)
 			}
 			continue
 		}
 
+		trace := s.beginDebugTrace()
 		result, responseErr := s.handleRequest(ctx, req)
+		s.logDebugTrace("request", req.Method, req.ID, trace, responseErr)
 		if err := s.writeResponse(req.ID, result, responseErr); err != nil {
 			return err
 		}
@@ -104,6 +205,8 @@ func (s *Server) handleRequest(ctx context.Context, req requestMessage) (any, *r
 				TextDocumentSync:        textDocumentSyncKindFull,
 				DocumentSymbolProvider:  true,
 				DefinitionProvider:      true,
+				ReferencesProvider:      true,
+				RenameProvider:          true,
 				HoverProvider:           true,
 				CompletionProvider:      completionOptions{},
 				WorkspaceSymbolProvider: true,
@@ -145,6 +248,26 @@ func (s *Server) handleRequest(ctx context.Context, req requestMessage) (any, *r
 			return nil, internalError(err)
 		}
 		return loc, nil
+	case "textDocument/references":
+		var params referenceParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return nil, invalidParams(err)
+		}
+		locations, err := s.references(ctx, golemfile.ID(params.TextDocument.URI), params.Position, params.Context.IncludeDeclaration)
+		if err != nil {
+			return nil, internalError(err)
+		}
+		return locations, nil
+	case "textDocument/rename":
+		var params renameParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return nil, invalidParams(err)
+		}
+		edit, err := s.rename(ctx, golemfile.ID(params.TextDocument.URI), params.Position, params.NewName)
+		if err != nil {
+			return nil, internalError(err)
+		}
+		return edit, nil
 	case "textDocument/hover":
 		var params textDocumentPositionParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -217,6 +340,12 @@ func (s *Server) handleNotification(ctx context.Context, req requestMessage) err
 			s.db.DeleteFile(id)
 		}
 		return s.publishDiagnostics(ctx, id)
+	case "workspace/didChangeWatchedFiles":
+		var params didChangeWatchedFilesParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return err
+		}
+		return s.applyWatchedFileChanges(ctx, params.Changes)
 	}
 	return nil
 }
@@ -338,7 +467,203 @@ func (s *Server) definition(ctx context.Context, id golemfile.ID, pos position) 
 				}, nil
 			}
 		}
+		typed, err := s.typedDefinition(ctx, id, pos)
+		if err != nil || typed != nil {
+			return typed, err
+		}
+		return s.importedDefinition(ctx, id, pos, name)
+	})
+}
+
+func (s *Server) typedDefinition(ctx context.Context, id golemfile.ID, pos position) (*location, error) {
+	files, err := s.semanticPackageFiles(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	importer := s.newSourceImporter(ctx, id)
+	selectorChain, selectorOK, err := s.selectorChainAt(ctx, id, pos)
+	if err != nil {
+		return nil, err
+	}
+	if selectorOK && len(selectorChain) >= 2 {
+		def, err := semantic.SelectorDefinition(ctx, files, string(id), pos.Line+1, selectorChain[len(selectorChain)-1], importer)
+		if err != nil || def != nil {
+			return crossPackageDefinitionLocation(def, id), err
+		}
+	}
+
+	def, err := semantic.DefinitionAt(ctx, files, string(id), parse.Position{
+		Line:   pos.Line + 1,
+		Column: pos.Character + 1,
+	}, importer)
+	if selectorOK {
+		return crossPackageDefinitionLocation(def, id), err
+	}
+	return semanticDefinitionLocation(def), err
+}
+
+func semanticDefinitionLocation(def *semantic.Definition) *location {
+	if def == nil {
+		return nil
+	}
+	return &location{
+		URI:   def.URI,
+		Range: fromParseRange(def.Range),
+	}
+}
+
+func crossPackageDefinitionLocation(def *semantic.Definition, current golemfile.ID) *location {
+	if def == nil || def.URI == string(current) {
+		return nil
+	}
+	return semanticDefinitionLocation(def)
+}
+
+func (s *Server) importedDefinition(ctx context.Context, id golemfile.ID, pos position, name string) (*location, error) {
+	chain, ok, err := s.selectorChainAt(ctx, id, pos)
+	if err != nil {
+		return nil, err
+	}
+	if ok && len(chain) >= 2 {
+		targetName := chain[len(chain)-1]
+		receiver := ""
+		if len(chain) >= 3 {
+			receiver = chain[len(chain)-2]
+		}
+		if receiver == "" {
+			if loc, err := s.inferredImportedReceiverDefinition(ctx, id, chain[0], targetName); err != nil || loc != nil {
+				return loc, err
+			}
+		}
+		return s.importedDefinitionByQualifier(ctx, id, chain[0], targetName, receiver)
+	}
+
+	qualifier, ok, err := s.selectorQualifierAt(ctx, id, pos)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return s.importedDefinitionByQualifier(ctx, id, qualifier, name, "")
+}
+
+func (s *Server) importedDefinitionByQualifier(ctx context.Context, id golemfile.ID, qualifier, name, receiver string) (*location, error) {
+	importPath, err := s.directImportPath(ctx, id, qualifier)
+	if err != nil || importPath == "" {
+		return nil, err
+	}
+	dirURI, ok, err := s.localImportPathDir(id, importPath)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		dirURI, ok = workspace.StandardImportPathDir(importPath)
+	}
+	if !ok {
+		dirURI, ok = s.vendorImportPathDir(id, importPath)
+	}
+	if !ok {
+		dirURI, ok, err = s.dependencyImportPathDir(id, importPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !ok {
 		return nil, nil
+	}
+	decls, err := s.packageDirDeclarations(ctx, dirURI)
+	if err != nil {
+		return nil, err
+	}
+	for _, decl := range decls {
+		if importedDeclMatches(decl, name, receiver) {
+			return &location{
+				URI:   decl.URI,
+				Range: fromParseRange(decl.SelectionRange),
+			}, nil
+		}
+	}
+	return nil, nil
+}
+
+func importedDeclMatches(decl parse.Decl, name, receiver string) bool {
+	if decl.Name != name {
+		return false
+	}
+	if receiver == "" {
+		return decl.Kind != parse.DeclMethod
+	}
+	return decl.Kind == parse.DeclMethod && decl.Receiver == receiver
+}
+
+func (s *Server) inferredImportedReceiverDefinition(ctx context.Context, id golemfile.ID, receiverName, methodName string) (*location, error) {
+	qualifier, receiver, ok, err := s.importedReceiverType(ctx, id, receiverName)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return s.importedDefinitionByQualifier(ctx, id, qualifier, methodName, receiver)
+}
+
+func (s *Server) importedReceiverType(ctx context.Context, id golemfile.ID, name string) (string, string, bool, error) {
+	key := db.QueryKey{Kind: "semantic.importedReceiverType", Key: string(id) + "|" + name}
+	result, err := db.Get(ctx, s.db, key, func(ctx context.Context) (importedReceiverTypeResult, error) {
+		content, ok := s.db.FileContent(ctx, id)
+		if !ok {
+			return importedReceiverTypeResult{}, nil
+		}
+		qualifier, receiver, ok := importedReceiverTypeInFile(content, name)
+		return importedReceiverTypeResult{Qualifier: qualifier, Receiver: receiver, OK: ok}, nil
+	})
+	return result.Qualifier, result.Receiver, result.OK, err
+}
+
+type importedReceiverTypeResult struct {
+	Qualifier string
+	Receiver  string
+	OK        bool
+}
+
+func (s *Server) references(ctx context.Context, id golemfile.ID, pos position, includeDeclaration bool) ([]location, error) {
+	key := db.QueryKey{Kind: "lsp.references", Key: positionKey(id, pos) + "|" + strconv.FormatBool(includeDeclaration) + "|" + s.currentBuildConfig().String()}
+	return db.Get(ctx, s.db, key, func(ctx context.Context) ([]location, error) {
+		files, err := s.semanticPackageFiles(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		refs, err := semantic.ReferencesAt(ctx, files, string(id), parse.Position{
+			Line:   pos.Line + 1,
+			Column: pos.Character + 1,
+		}, includeDeclaration)
+		if err != nil {
+			return nil, err
+		}
+		locations := make([]location, 0, len(refs))
+		for _, ref := range refs {
+			locations = append(locations, location{
+				URI:   ref.URI,
+				Range: fromParseRange(ref.Range),
+			})
+		}
+		return locations, nil
+	})
+}
+
+func (s *Server) rename(ctx context.Context, id golemfile.ID, pos position, newName string) (workspaceEdit, error) {
+	if !validRenameIdentifier(newName) {
+		return workspaceEdit{}, fmt.Errorf("invalid rename identifier: %q", newName)
+	}
+	key := db.QueryKey{Kind: "lsp.rename", Key: positionKey(id, pos) + "|" + newName + "|" + s.currentBuildConfig().String()}
+	return db.Get(ctx, s.db, key, func(ctx context.Context) (workspaceEdit, error) {
+		locations, err := s.references(ctx, id, pos, true)
+		if err != nil {
+			return workspaceEdit{}, err
+		}
+		edit := workspaceEdit{Changes: make(map[string][]textEdit)}
+		for _, loc := range locations {
+			edit.Changes[loc.URI] = append(edit.Changes[loc.URI], textEdit{
+				Range:   loc.Range,
+				NewText: newName,
+			})
+		}
+		return edit, nil
 	})
 }
 
@@ -450,7 +775,15 @@ func (s *Server) importPathCompletionItems(ctx context.Context, id golemfile.ID,
 	if err != nil {
 		return nil, err
 	}
-	items := make([]completionItem, 0, len(paths)+len(localPaths))
+	vendorPaths, err := s.vendorImportPaths(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	dependencyPaths, err := s.dependencyImportPaths(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]completionItem, 0, len(paths)+len(localPaths)+len(vendorPaths)+len(dependencyPaths))
 	seen := make(map[string]bool)
 	for _, path := range paths {
 		if prefix != "" && !strings.HasPrefix(path, prefix) {
@@ -476,6 +809,30 @@ func (s *Server) importPathCompletionItems(ctx context.Context, id golemfile.ID,
 			SortText: completionSortText(completionItemKindModule, path),
 		})
 	}
+	for _, path := range vendorPaths {
+		if seen[path] || (prefix != "" && !strings.HasPrefix(path, prefix)) {
+			continue
+		}
+		seen[path] = true
+		items = append(items, completionItem{
+			Label:    path,
+			Kind:     completionItemKindModule,
+			Detail:   "vendor package",
+			SortText: completionSortText(completionItemKindModule, path),
+		})
+	}
+	for _, path := range dependencyPaths {
+		if seen[path] || (prefix != "" && !strings.HasPrefix(path, prefix)) {
+			continue
+		}
+		seen[path] = true
+		items = append(items, completionItem{
+			Label:    path,
+			Kind:     completionItemKindModule,
+			Detail:   "dependency module",
+			SortText: completionSortText(completionItemKindModule, path),
+		})
+	}
 	return items, nil
 }
 
@@ -489,7 +846,43 @@ func (s *Server) moduleImportPaths(ctx context.Context, id golemfile.ID) ([]stri
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return workspace.ModuleImportPaths(root)
+		paths, err := workspace.ModuleImportPaths(root)
+		if err != nil {
+			return nil, err
+		}
+		workspacePaths, err := workspace.WorkspaceModuleImportPaths(root)
+		if err != nil {
+			return nil, err
+		}
+		return mergeImportPaths(paths, workspacePaths), nil
+	})
+}
+
+func (s *Server) vendorImportPaths(ctx context.Context, id golemfile.ID) ([]string, error) {
+	root, ok := workspace.NearestModuleRoot(id)
+	if !ok {
+		return nil, nil
+	}
+	key := db.QueryKey{Kind: "workspace.vendorImportPaths", Key: root}
+	return db.Get(ctx, s.db, key, func(ctx context.Context) ([]string, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return workspace.VendorImportPaths(root)
+	})
+}
+
+func (s *Server) dependencyImportPaths(ctx context.Context, id golemfile.ID) ([]string, error) {
+	root, ok := workspace.NearestModuleRoot(id)
+	if !ok {
+		return nil, nil
+	}
+	key := db.QueryKey{Kind: "workspace.dependencyImportPaths", Key: root + "|" + workspace.DefaultModuleCache()}
+	return db.Get(ctx, s.db, key, func(ctx context.Context) ([]string, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return workspace.DependencyImportPaths(root, workspace.DefaultModuleCache())
 	})
 }
 
@@ -508,6 +901,9 @@ func (s *Server) directImportPath(ctx context.Context, id golemfile.ID, qualifie
 		if !ok {
 			return "", nil
 		}
+		if importPath, err := s.localDirectImportPath(ctx, id, qualifier, content); err != nil || importPath != "" {
+			return importPath, err
+		}
 		return semantic.DirectImportPath(ctx, semantic.File{
 			URI:     string(id),
 			Content: content,
@@ -515,10 +911,238 @@ func (s *Server) directImportPath(ctx context.Context, id golemfile.ID, qualifie
 	})
 }
 
+func (s *Server) localDirectImportPath(ctx context.Context, id golemfile.ID, qualifier string, content []byte) (string, error) {
+	aliases, unaliased, err := semantic.DirectImportSpecs(ctx, semantic.File{
+		URI:     string(id),
+		Content: content,
+	})
+	if err != nil {
+		return "", err
+	}
+	if importPath := aliases[qualifier]; importPath != "" {
+		return importPath, nil
+	}
+	for _, importPath := range unaliased {
+		dirURI, ok, err := s.localImportPathDir(id, importPath)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			continue
+		}
+		name, err := s.packageDirName(ctx, dirURI)
+		if err != nil {
+			return "", err
+		}
+		if name == qualifier {
+			return importPath, nil
+		}
+	}
+	for _, importPath := range unaliased {
+		if importPathBase(importPath) == qualifier {
+			return importPath, nil
+		}
+	}
+	return "", nil
+}
+
+func (s *Server) localImportPathDir(id golemfile.ID, importPath string) (string, bool, error) {
+	root, ok := workspace.NearestModuleRoot(id)
+	if !ok {
+		return "", false, nil
+	}
+	dirURI, ok, err := workspace.ImportPathDir(root, importPath)
+	if err != nil || ok {
+		return dirURI, ok, err
+	}
+	return workspace.WorkspaceImportPathDir(root, importPath)
+}
+
+func (s *Server) vendorImportPathDir(id golemfile.ID, importPath string) (string, bool) {
+	root, ok := workspace.NearestModuleRoot(id)
+	if !ok {
+		return "", false
+	}
+	return workspace.VendorImportPathDir(root, importPath)
+}
+
+func (s *Server) dependencyImportPathDir(id golemfile.ID, importPath string) (string, bool, error) {
+	root, ok := workspace.NearestModuleRoot(id)
+	if !ok {
+		return "", false, nil
+	}
+	return workspace.DependencyImportPathDir(root, importPath, workspace.DefaultModuleCache())
+}
+
+func (s *Server) newSourceImporter(ctx context.Context, from golemfile.ID) types.Importer {
+	return &sourceImporter{
+		server:   s,
+		ctx:      ctx,
+		from:     from,
+		fallback: importer.Default(),
+		seen:     make(map[string]*types.Package),
+		loading:  make(map[string]bool),
+	}
+}
+
+type sourceImporter struct {
+	server   *Server
+	ctx      context.Context
+	from     golemfile.ID
+	fallback types.Importer
+	seen     map[string]*types.Package
+	loading  map[string]bool
+}
+
+func (i *sourceImporter) Import(path string) (*types.Package, error) {
+	return i.ImportFrom(path, "", 0)
+}
+
+func (i *sourceImporter) ImportFrom(path, srcDir string, mode types.ImportMode) (*types.Package, error) {
+	if pkg := i.seen[path]; pkg != nil {
+		return pkg, nil
+	}
+	if i.loading[path] {
+		return types.NewPackage(path, importPathBase(path)), nil
+	}
+	if err := i.ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	dirURI, ok, err := i.server.sourceImportPathDir(i.from, path)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		if importerFrom, ok := i.fallback.(types.ImporterFrom); ok {
+			return importerFrom.ImportFrom(path, srcDir, mode)
+		}
+		return i.fallback.Import(path)
+	}
+
+	i.loading[path] = true
+	defer delete(i.loading, path)
+
+	files, err := i.server.semanticPackageDirFiles(i.ctx, dirURI)
+	if err != nil {
+		return nil, err
+	}
+	pkg, err := semantic.TypeCheckPackage(i.ctx, files, path, i)
+	if err != nil {
+		return nil, err
+	}
+	i.seen[path] = pkg
+	return pkg, nil
+}
+
+func (s *Server) sourceImportPathDir(id golemfile.ID, importPath string) (string, bool, error) {
+	dirURI, ok, err := s.localImportPathDir(id, importPath)
+	if err != nil || ok {
+		return dirURI, ok, err
+	}
+	if dirURI, ok := s.vendorImportPathDir(id, importPath); ok {
+		return dirURI, true, nil
+	}
+	return s.dependencyImportPathDir(id, importPath)
+}
+
+func (s *Server) semanticPackageDirFiles(ctx context.Context, dirURI string) ([]semantic.File, error) {
+	if err := s.scanPackageDir(dirURI); err != nil {
+		return nil, err
+	}
+	var files []semantic.File
+	for _, fileID := range s.db.FileIDs(ctx) {
+		if workspace.FileDir(fileID) != dirURI {
+			continue
+		}
+		include, err := s.fileIncluded(ctx, fileID)
+		if err != nil {
+			return nil, err
+		}
+		if !include {
+			continue
+		}
+		content, ok := s.db.FileContent(ctx, fileID)
+		if !ok {
+			continue
+		}
+		files = append(files, semantic.File{
+			URI:     string(fileID),
+			Content: content,
+		})
+	}
+	return files, nil
+}
+
+func (s *Server) packageDirName(ctx context.Context, dirURI string) (string, error) {
+	key := db.QueryKey{Kind: "package.dirName", Key: dirURI + "|" + s.currentBuildConfig().String()}
+	return db.Get(ctx, s.db, key, func(ctx context.Context) (string, error) {
+		if err := s.scanPackageDir(dirURI); err != nil {
+			return "", err
+		}
+		for _, fileID := range s.db.FileIDs(ctx) {
+			if workspace.FileDir(fileID) != dirURI {
+				continue
+			}
+			include, err := s.fileIncluded(ctx, fileID)
+			if err != nil {
+				return "", err
+			}
+			if !include {
+				continue
+			}
+			name, err := s.packageName(ctx, fileID)
+			if err != nil {
+				return "", err
+			}
+			if name != "" {
+				return name, nil
+			}
+		}
+		return "", nil
+	})
+}
+
+func (s *Server) packageDirDeclarations(ctx context.Context, dirURI string) ([]parse.Decl, error) {
+	if err := s.scanPackageDir(dirURI); err != nil {
+		return nil, err
+	}
+	key := db.QueryKey{Kind: "package.dirDecls", Key: dirURI + "|" + s.currentBuildConfig().String()}
+	return db.Get(ctx, s.db, key, func(ctx context.Context) ([]parse.Decl, error) {
+		var decls []parse.Decl
+		for _, fileID := range s.db.FileIDs(ctx) {
+			if workspace.FileDir(fileID) != dirURI {
+				continue
+			}
+			include, err := s.fileIncluded(ctx, fileID)
+			if err != nil {
+				return nil, err
+			}
+			if !include {
+				continue
+			}
+			fileDecls, err := s.declarations(ctx, fileID)
+			if err != nil {
+				return nil, err
+			}
+			decls = append(decls, fileDecls...)
+		}
+		return decls, nil
+	})
+}
+
 func (s *Server) exportSurfaceForImportPath(ctx context.Context, importPath string) (semantic.ExportSurface, error) {
 	key := db.QueryKey{Kind: "semantic.exportSurfaceForImportPath", Key: importPath}
 	return db.Get(ctx, s.db, key, func(ctx context.Context) (semantic.ExportSurface, error) {
-		return semantic.ExportSurfaceForImportPath(ctx, importPath)
+		if surface, ok, err := s.exportSurfaceCache.Load(ctx, importPath); err == nil && ok {
+			return surface, nil
+		}
+		surface, err := semantic.ExportSurfaceForImportPath(ctx, importPath)
+		if err != nil {
+			return semantic.ExportSurface{}, err
+		}
+		_ = s.exportSurfaceCache.Store(ctx, surface)
+		return surface, nil
 	})
 }
 
@@ -651,11 +1275,58 @@ func (s *Server) scanWorkspaceRoots() error {
 		if err != nil {
 			return err
 		}
+		seen := make(map[golemfile.ID]bool, len(files))
 		for _, file := range files {
+			seen[file.ID] = true
 			if s.isOpen(file.ID) {
 				continue
 			}
 			s.db.SetFile(file.ID, 0, file.Content)
+		}
+		for _, id := range s.db.FileIDs(context.Background()) {
+			if s.isOpen(id) || seen[id] || !workspace.FileInRoot(root, id) {
+				continue
+			}
+			if snapshot, ok := s.db.File(id); ok && snapshot.Version != 0 {
+				continue
+			}
+			s.db.DeleteFile(id)
+		}
+	}
+	return nil
+}
+
+func (s *Server) applyWatchedFileChanges(ctx context.Context, changes []fileEvent) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	s.db.ClearMemo()
+	for _, change := range changes {
+		id := golemfile.ID(change.URI)
+		switch change.Type {
+		case fileChangeTypeCreated, fileChangeTypeChanged:
+			if s.isOpen(id) {
+				continue
+			}
+			content, ok, err := readDiskFile(id)
+			if err != nil {
+				return err
+			}
+			if ok {
+				s.db.SetFile(id, 0, content)
+				if strings.HasSuffix(change.URI, ".go") {
+					if err := s.publishDiagnostics(ctx, id); err != nil {
+						return err
+					}
+				}
+			} else {
+				s.db.DeleteFile(id)
+			}
+		case fileChangeTypeDeleted:
+			if s.isOpen(id) {
+				continue
+			}
+			s.db.DeleteFile(id)
 		}
 	}
 	return nil
@@ -733,6 +1404,12 @@ func (s *Server) setWorkspaceRoots(roots []string) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 	s.roots = append([]string(nil), roots...)
+}
+
+func (s *Server) setExportSurfaceCache(cache cache.ExportSurfaceCache) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	s.exportSurfaceCache = cache
 }
 
 func (s *Server) currentWorkspaceRoots() []string {
@@ -813,6 +1490,42 @@ func (s *Server) identifierAt(ctx context.Context, id golemfile.ID, pos position
 			Column: pos.Character + 1,
 		})
 	})
+}
+
+func (s *Server) selectorQualifierAt(ctx context.Context, id golemfile.ID, pos position) (string, bool, error) {
+	key := db.QueryKey{Kind: "parse.selectorQualifierAt", Key: positionKey(id, pos)}
+	result, err := db.Get(ctx, s.db, key, func(ctx context.Context) (selectorQualifierResult, error) {
+		content, ok := s.db.FileContent(ctx, id)
+		if !ok {
+			return selectorQualifierResult{}, nil
+		}
+		qualifier, ok := selectorQualifierAt(content, pos)
+		return selectorQualifierResult{Qualifier: qualifier, OK: ok}, nil
+	})
+	return result.Qualifier, result.OK, err
+}
+
+func (s *Server) selectorChainAt(ctx context.Context, id golemfile.ID, pos position) ([]string, bool, error) {
+	key := db.QueryKey{Kind: "parse.selectorChainAt", Key: positionKey(id, pos)}
+	result, err := db.Get(ctx, s.db, key, func(ctx context.Context) (selectorChainResult, error) {
+		content, ok := s.db.FileContent(ctx, id)
+		if !ok {
+			return selectorChainResult{}, nil
+		}
+		chain, ok := selectorChainAt(content, pos)
+		return selectorChainResult{Chain: chain, OK: ok}, nil
+	})
+	return result.Chain, result.OK, err
+}
+
+type selectorQualifierResult struct {
+	Qualifier string
+	OK        bool
+}
+
+type selectorChainResult struct {
+	Chain []string
+	OK    bool
 }
 
 type completionContext struct {
@@ -901,6 +1614,216 @@ func completionSortText(kind completionItemKind, label string) string {
 		rank = "6"
 	}
 	return rank + "_" + label
+}
+
+func validRenameIdentifier(name string) bool {
+	if name == "_" {
+		return false
+	}
+	expr, err := parser.ParseExpr(name)
+	if err != nil {
+		return false
+	}
+	ident, ok := expr.(*ast.Ident)
+	return ok && ident.Name == name
+}
+
+func importPathBase(importPath string) string {
+	index := strings.LastIndex(importPath, "/")
+	if index < 0 {
+		return importPath
+	}
+	return importPath[index+1:]
+}
+
+func mergeImportPaths(groups ...[]string) []string {
+	seen := make(map[string]bool)
+	var merged []string
+	for _, group := range groups {
+		for _, importPath := range group {
+			if seen[importPath] {
+				continue
+			}
+			seen[importPath] = true
+			merged = append(merged, importPath)
+		}
+	}
+	return merged
+}
+
+func selectorQualifierAt(content []byte, pos position) (string, bool) {
+	lineStart := 0
+	currentLine := 0
+	for i, b := range content {
+		if currentLine == pos.Line {
+			break
+		}
+		if b == '\n' {
+			currentLine++
+			lineStart = i + 1
+		}
+	}
+	if currentLine != pos.Line {
+		return "", false
+	}
+
+	lineEnd := len(content)
+	if next := bytes.IndexByte(content[lineStart:], '\n'); next >= 0 {
+		lineEnd = lineStart + next
+	}
+	cursor := min(lineStart+pos.Character, lineEnd)
+	selectorStart := cursor
+	for selectorStart > lineStart && isIdentifierByte(content[selectorStart-1]) {
+		selectorStart--
+	}
+	selectorEnd := cursor
+	for selectorEnd < lineEnd && isIdentifierByte(content[selectorEnd]) {
+		selectorEnd++
+	}
+	if selectorStart == selectorEnd || selectorStart <= lineStart || content[selectorStart-1] != '.' {
+		return "", false
+	}
+	qualifierEnd := selectorStart - 1
+	qualifierStart := qualifierEnd
+	for qualifierStart > lineStart && isIdentifierByte(content[qualifierStart-1]) {
+		qualifierStart--
+	}
+	if qualifierStart == qualifierEnd {
+		return "", false
+	}
+	return string(content[qualifierStart:qualifierEnd]), true
+}
+
+func selectorChainAt(content []byte, pos position) ([]string, bool) {
+	lineStart := 0
+	currentLine := 0
+	for i, b := range content {
+		if currentLine == pos.Line {
+			break
+		}
+		if b == '\n' {
+			currentLine++
+			lineStart = i + 1
+		}
+	}
+	if currentLine != pos.Line {
+		return nil, false
+	}
+
+	lineEnd := len(content)
+	if next := bytes.IndexByte(content[lineStart:], '\n'); next >= 0 {
+		lineEnd = lineStart + next
+	}
+	cursor := min(lineStart+pos.Character, lineEnd)
+	identStart := cursor
+	for identStart > lineStart && isIdentifierByte(content[identStart-1]) {
+		identStart--
+	}
+	identEnd := cursor
+	for identEnd < lineEnd && isIdentifierByte(content[identEnd]) {
+		identEnd++
+	}
+	if identStart == identEnd {
+		return nil, false
+	}
+
+	start := identStart
+	for start > lineStart {
+		if content[start-1] != '.' {
+			break
+		}
+		prevEnd := start - 1
+		prevStart := prevEnd
+		for prevStart > lineStart && isIdentifierByte(content[prevStart-1]) {
+			prevStart--
+		}
+		if prevStart == prevEnd {
+			break
+		}
+		start = prevStart
+	}
+	end := identEnd
+	for end < lineEnd {
+		if content[end] != '.' {
+			break
+		}
+		nextStart := end + 1
+		nextEnd := nextStart
+		for nextEnd < lineEnd && isIdentifierByte(content[nextEnd]) {
+			nextEnd++
+		}
+		if nextStart == nextEnd {
+			break
+		}
+		end = nextEnd
+	}
+
+	raw := strings.Split(string(content[start:end]), ".")
+	chain := raw[:0]
+	for _, item := range raw {
+		if item != "" {
+			chain = append(chain, item)
+		}
+	}
+	if len(chain) < 2 {
+		return nil, false
+	}
+	return chain, true
+}
+
+func importedReceiverTypeInFile(content []byte, name string) (string, string, bool) {
+	file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.SkipObjectResolution)
+	if err != nil && file == nil {
+		return "", "", false
+	}
+	var qualifier, receiver string
+	found := false
+	ast.Inspect(file, func(node ast.Node) bool {
+		if found {
+			return false
+		}
+		gen, ok := node.(*ast.GenDecl)
+		if !ok || gen.Tok != token.VAR {
+			return true
+		}
+		qualifier, receiver, found = importedReceiverTypeInGenDecl(gen, name)
+		return !found
+	})
+	return qualifier, receiver, found
+}
+
+func importedReceiverTypeInGenDecl(gen *ast.GenDecl, name string) (string, string, bool) {
+	for _, spec := range gen.Specs {
+		value, ok := spec.(*ast.ValueSpec)
+		if !ok || value.Type == nil {
+			continue
+		}
+		qualifier, receiver, ok := importedReceiverTypeExpr(value.Type)
+		if !ok {
+			continue
+		}
+		for _, candidate := range value.Names {
+			if candidate.Name == name {
+				return qualifier, receiver, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func importedReceiverTypeExpr(expr ast.Expr) (string, string, bool) {
+	switch expr := expr.(type) {
+	case *ast.SelectorExpr:
+		qualifier, ok := expr.X.(*ast.Ident)
+		if !ok {
+			return "", "", false
+		}
+		return qualifier.Name, expr.Sel.Name, true
+	case *ast.StarExpr:
+		return importedReceiverTypeExpr(expr.X)
+	default:
+		return "", "", false
+	}
 }
 
 func completionContextAt(content []byte, pos position) completionContext {

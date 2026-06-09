@@ -67,6 +67,32 @@ import f "fmt"
 	}
 }
 
+func TestDirectImportSpecsReturnsAliasesAndUnaliasedPaths(t *testing.T) {
+	aliases, unaliased, err := DirectImportSpecs(context.Background(), File{
+		URI: "file:///sample.go",
+		Content: []byte(`package sample
+
+import (
+	"example.com/project/lib"
+	w "example.com/project/widgets"
+	_ "example.com/project/sideeffect"
+)
+`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aliases["w"] != "example.com/project/widgets" {
+		t.Fatalf("alias w = %q, want widgets import", aliases["w"])
+	}
+	if _, ok := aliases["_"]; ok {
+		t.Fatal("blank import was returned as an alias")
+	}
+	if len(unaliased) != 1 || unaliased[0] != "example.com/project/lib" {
+		t.Fatalf("unaliased imports = %+v, want lib only", unaliased)
+	}
+}
+
 func hasImportedSymbol(symbols []ImportedSymbol, name string) bool {
 	for _, symbol := range symbols {
 		if symbol.Name == name {

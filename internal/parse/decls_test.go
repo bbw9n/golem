@@ -24,20 +24,21 @@ func (Thing) Method() {}
 	}
 
 	want := []struct {
-		name string
-		kind DeclKind
+		name     string
+		kind     DeclKind
+		receiver string
 	}{
-		{"Answer", DeclConst},
-		{"Thing", DeclType},
-		{"Do", DeclFunc},
-		{"Method", DeclMethod},
+		{"Answer", DeclConst, ""},
+		{"Thing", DeclType, ""},
+		{"Do", DeclFunc, ""},
+		{"Method", DeclMethod, "Thing"},
 	}
 	if len(decls) != len(want) {
 		t.Fatalf("len(decls) = %d, want %d", len(decls), len(want))
 	}
 	for i, item := range want {
-		if decls[i].Name != item.name || decls[i].Kind != item.kind {
-			t.Fatalf("decls[%d] = (%q, %q), want (%q, %q)", i, decls[i].Name, decls[i].Kind, item.name, item.kind)
+		if decls[i].Name != item.name || decls[i].Kind != item.kind || decls[i].Receiver != item.receiver {
+			t.Fatalf("decls[%d] = (%q, %q, %q), want (%q, %q, %q)", i, decls[i].Name, decls[i].Kind, decls[i].Receiver, item.name, item.kind, item.receiver)
 		}
 	}
 }

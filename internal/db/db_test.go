@@ -36,6 +36,37 @@ func TestGetMemoizesWithinRevision(t *testing.T) {
 	}
 }
 
+func TestQueryStatsTracksHitsAndMisses(t *testing.T) {
+	database := New()
+	key := QueryKey{Kind: "test", Key: "stats"}
+
+	compute := func(context.Context) (int, error) {
+		time.Sleep(time.Millisecond)
+		return 42, nil
+	}
+
+	for range 2 {
+		got, err := Get(context.Background(), database, key, compute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != 42 {
+			t.Fatalf("Get() = %d, want 42", got)
+		}
+	}
+
+	stats := database.QueryStats()[key]
+	if stats.Misses != 1 {
+		t.Fatalf("stats.Misses = %d, want 1", stats.Misses)
+	}
+	if stats.Hits != 1 {
+		t.Fatalf("stats.Hits = %d, want 1", stats.Hits)
+	}
+	if stats.TotalCompute <= 0 {
+		t.Fatalf("stats.TotalCompute = %s, want positive duration", stats.TotalCompute)
+	}
+}
+
 func TestGetCoalescesConcurrentComputes(t *testing.T) {
 	database := New()
 	key := QueryKey{Kind: "test", Key: "coalesced"}
@@ -97,6 +128,62 @@ func TestGetCoalescesConcurrentComputes(t *testing.T) {
 	}
 }
 
+func TestQueryStatsTracksCoalescedWaiters(t *testing.T) {
+	database := New()
+	key := QueryKey{Kind: "test", Key: "coalesced-stats"}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	compute := func(context.Context) (int, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return 42, nil
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := Get(context.Background(), database, key, compute)
+		errs <- err
+	}()
+	<-started
+
+	for range 7 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := Get(context.Background(), database, key, compute)
+			errs <- err
+		}()
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stats := database.QueryStats()[key]
+	if stats.Misses != 1 {
+		t.Fatalf("stats.Misses = %d, want 1", stats.Misses)
+	}
+	if stats.Coalesced != 7 {
+		t.Fatalf("stats.Coalesced = %d, want 7", stats.Coalesced)
+	}
+	if stats.TotalWait <= 0 {
+		t.Fatalf("stats.TotalWait = %s, want positive duration", stats.TotalWait)
+	}
+}
+
 func TestGetCoalescesConcurrentErrors(t *testing.T) {
 	database := New()
 	key := QueryKey{Kind: "test", Key: "coalesced-error"}
@@ -143,6 +230,30 @@ func TestGetCoalescesConcurrentErrors(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("compute calls = %d, want 1", calls.Load())
+	}
+}
+
+func TestQueryStatsTracksErrors(t *testing.T) {
+	database := New()
+	key := QueryKey{Kind: "test", Key: "error-stats"}
+	wantErr := errors.New("boom")
+
+	_, err := Get(context.Background(), database, key, func(context.Context) (int, error) {
+		return 0, wantErr
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Get() error = %v, want %v", err, wantErr)
+	}
+
+	stats := database.QueryStats()[key]
+	if stats.Misses != 1 {
+		t.Fatalf("stats.Misses = %d, want 1", stats.Misses)
+	}
+	if stats.Errors != 1 {
+		t.Fatalf("stats.Errors = %d, want 1", stats.Errors)
+	}
+	if stats.LastErrorText != wantErr.Error() {
+		t.Fatalf("stats.LastErrorText = %q, want %q", stats.LastErrorText, wantErr.Error())
 	}
 }
 
@@ -193,6 +304,52 @@ func TestGetReusesWhenDependencyHashIsUnchanged(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("compute calls after dependency edit = %d, want 2", calls)
+	}
+}
+
+func TestClearMemoForcesRecompute(t *testing.T) {
+	database := New()
+	key := QueryKey{Kind: "test", Key: "clear"}
+	calls := 0
+	compute := func(context.Context) (int, error) {
+		calls++
+		return calls, nil
+	}
+
+	got, err := Get(context.Background(), database, key, compute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 1 {
+		t.Fatalf("first Get = %d, want 1", got)
+	}
+	database.ClearMemo()
+	got, err = Get(context.Background(), database, key, compute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 2 {
+		t.Fatalf("Get after ClearMemo = %d, want 2", got)
+	}
+}
+
+func TestResetQueryStats(t *testing.T) {
+	database := New()
+	key := QueryKey{Kind: "test", Key: "reset-stats"}
+
+	_, err := Get(context.Background(), database, key, func(context.Context) (int, error) {
+		return 1, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(database.QueryStats()) == 0 {
+		t.Fatal("QueryStats() unexpectedly empty before reset")
+	}
+
+	database.ResetQueryStats()
+	if got := database.QueryStats(); len(got) != 0 {
+		t.Fatalf("len(QueryStats()) after reset = %d, want 0", len(got))
 	}
 }
 

@@ -42,6 +42,8 @@ type serverCapabilities struct {
 	TextDocumentSync        int               `json:"textDocumentSync"`
 	DocumentSymbolProvider  bool              `json:"documentSymbolProvider"`
 	DefinitionProvider      bool              `json:"definitionProvider"`
+	ReferencesProvider      bool              `json:"referencesProvider"`
+	RenameProvider          bool              `json:"renameProvider"`
 	HoverProvider           bool              `json:"hoverProvider"`
 	CompletionProvider      completionOptions `json:"completionProvider"`
 	WorkspaceSymbolProvider bool              `json:"workspaceSymbolProvider"`
@@ -89,6 +91,23 @@ type didCloseTextDocumentParams struct {
 	TextDocument textDocumentIdentifier `json:"textDocument"`
 }
 
+type didChangeWatchedFilesParams struct {
+	Changes []fileEvent `json:"changes"`
+}
+
+type fileEvent struct {
+	URI  string         `json:"uri"`
+	Type fileChangeType `json:"type"`
+}
+
+type fileChangeType int
+
+const (
+	fileChangeTypeCreated fileChangeType = 1
+	fileChangeTypeChanged fileChangeType = 2
+	fileChangeTypeDeleted fileChangeType = 3
+)
+
 type documentSymbolParams struct {
 	TextDocument textDocumentIdentifier `json:"textDocument"`
 }
@@ -100,6 +119,31 @@ type workspaceSymbolParams struct {
 type textDocumentPositionParams struct {
 	TextDocument textDocumentIdentifier `json:"textDocument"`
 	Position     position               `json:"position"`
+}
+
+type referenceParams struct {
+	TextDocument textDocumentIdentifier `json:"textDocument"`
+	Position     position               `json:"position"`
+	Context      referenceContext       `json:"context,omitempty"`
+}
+
+type referenceContext struct {
+	IncludeDeclaration bool `json:"includeDeclaration"`
+}
+
+type renameParams struct {
+	TextDocument textDocumentIdentifier `json:"textDocument"`
+	Position     position               `json:"position"`
+	NewName      string                 `json:"newName"`
+}
+
+type workspaceEdit struct {
+	Changes map[string][]textEdit `json:"changes,omitempty"`
+}
+
+type textEdit struct {
+	Range   lspRange `json:"range"`
+	NewText string   `json:"newText"`
 }
 
 type completionList struct {

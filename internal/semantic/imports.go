@@ -52,6 +52,36 @@ func DirectImportPath(ctx context.Context, file File, qualifier string) (string,
 	return "", nil
 }
 
+func DirectImportSpecs(ctx context.Context, file File) (map[string]string, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, file.URI, file.Content, parser.ImportsOnly|parser.SkipObjectResolution)
+	if err != nil && parsed == nil {
+		return nil, nil, err
+	}
+
+	aliases := make(map[string]string)
+	var unaliased []string
+	for _, spec := range parsed.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		if spec.Name == nil {
+			unaliased = append(unaliased, path)
+			continue
+		}
+		if spec.Name.Name == "." || spec.Name.Name == "_" {
+			continue
+		}
+		aliases[spec.Name.Name] = path
+	}
+	return aliases, unaliased, nil
+}
+
 // ExportSurfaceForImportPath returns a compact exported symbol surface for an
 // import path. Callers can cache this independently from file-local aliases.
 func ExportSurfaceForImportPath(ctx context.Context, importPath string) (ExportSurface, error) {
